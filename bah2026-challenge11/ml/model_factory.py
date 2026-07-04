@@ -12,7 +12,7 @@ from loguru import logger
 
 from ml.model import DualEncoder, ProjectionHead
 
-BackboneType = Literal["resnet50", "vit", "remoteclip", "georsCLIP"]
+BackboneType = Literal["resnet18", "resnet50", "vit", "remoteclip", "georsCLIP"]
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +84,9 @@ class RemoteCLIPSingleEncoder(nn.Module):
         Returns:
             L2-normalized embeddings (B, emb_dim).
         """
+        # Adapt single channel (SAR) to 3-channel for visual CLIP backbones
+        if x.shape[1] == 1:
+            x = x.repeat(1, 3, 1, 1)
         features = self.backbone(x)
         if isinstance(features, (list, tuple)):
             features = features[0]
@@ -139,7 +142,7 @@ class RemoteCLIPDualEncoder(nn.Module):
 
 
 def create_model(
-    backbone: BackboneType = "vit",
+    backbone: BackboneType = "resnet18",
     emb_dim: int = 256,
     checkpoint_path: Optional[str] = None,
     device: Optional[str] = None,
@@ -148,8 +151,8 @@ def create_model(
     """Instantiate a dual encoder model with the chosen backbone.
 
     Args:
-        backbone:        One of ``"resnet50"``, ``"vit"``, ``"remoteclip"``,
-                         ``"georsCLIP"``.
+        backbone:        One of ``"resnet18"``, ``"resnet50"``, ``"vit"``,
+                         ``"remoteclip"``, ``"georsCLIP"``.
         emb_dim:         Output embedding dimension (default 256).
         checkpoint_path: Optional path to a ``best_model.pt`` checkpoint.
         device:          Device string (default: auto-detect).
@@ -160,20 +163,26 @@ def create_model(
 
     Example::
 
-        model = create_model(backbone="remoteclip", emb_dim=256)
+        model = create_model(backbone="resnet18", emb_dim=256)
     """
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
     key = backbone.lower()
 
-    if key in ("resnet50", "vit"):
+    if key in ("resnet18", "resnet50"):
         logger.info(f"Creating DualEncoder with backbone={backbone}.")
         model: nn.Module = DualEncoder(
             emb_dim=emb_dim,
             backbone=key,
             with_thermal=with_thermal,
         )
+
+    elif key == "vit":
+        logger.info("Creating ViTSDualEncoder (ViT-S/16) backbone.")
+        from ml.vit_backbone import ViTSDualEncoder
+        model = ViTSDualEncoder(emb_dim=emb_dim)
+
 
     elif key == "remoteclip":
         logger.info("Creating DualEncoder with RemoteCLIP backbone.")
@@ -192,7 +201,7 @@ def create_model(
     else:
         raise ValueError(
             f"Unknown backbone {backbone!r}. "
-            "Choose from 'resnet50', 'vit', 'remoteclip', 'georsCLIP'."
+            "Choose from 'resnet18', 'resnet50', 'vit', 'remoteclip', 'georsCLIP'."
         )
 
     if checkpoint_path is not None:
@@ -209,3 +218,4 @@ def create_model(
     model = model.to(device)
     model.eval()
     return model
+

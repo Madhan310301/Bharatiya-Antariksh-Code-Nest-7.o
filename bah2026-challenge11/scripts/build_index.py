@@ -37,8 +37,8 @@ def parse_args() -> argparse.Namespace:
                    help="Limit to first N pairs (default: all).")
     p.add_argument("--batch_size", type=int, default=64)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--backbone", default="resnet50",
-                   choices=["resnet50", "remoteclip", "georsCLIP"])
+    p.add_argument("--backbone", default="resnet18",
+                   choices=["resnet18", "resnet50", "vit", "remoteclip", "georsCLIP"])
     p.add_argument("--split", default="test",
                    choices=["train", "val", "test"],
                    help="Dataset split to index.")

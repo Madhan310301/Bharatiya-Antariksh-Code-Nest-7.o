@@ -10,7 +10,8 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from pathlib import Path
 from loguru import logger
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -146,6 +147,17 @@ def _check_model() -> None:
 # ---------------------------------------------------------------------------
 
 
+@app.get("/", tags=["system"])
+async def root():
+    """Return API info and links to documentation."""
+    return {
+        "message": "Welcome to the Cross-Modal Satellite Image Retrieval API",
+        "status": "active",
+        "documentation": "/docs",
+        "health": "/api/health"
+    }
+
+
 @app.get("/api/health", response_model=HealthResponse, tags=["system"])
 async def health():
     """Return service health and current index statistics."""
@@ -168,6 +180,43 @@ async def index_stats():
         emb_dim=engine.emb_dim,
         memory_usage_mb=round(engine.memory_usage_mb, 2),
     )
+
+
+@app.get("/api/images/{modality}/{pair_id}", tags=["retrieval"])
+async def get_image(modality: str, pair_id: str):
+    """Retrieve the raw image file from disk for a given pair_id and modality."""
+    data_dir = os.getenv("DATA_DIR", "A:/ISRO - Hackathon/SatBridge/Dataset - New/spring")
+    
+    modality = modality.lower().strip()
+    if modality not in ("sar", "optical", "s1", "s2"):
+        raise HTTPException(status_code=400, detail="Invalid modality")
+        
+    m_dir = "s1" if modality in ("sar", "s1") else "s2"
+    
+    # Standardize pair_id based on modality:
+    # SAR files should have _s1_, Optical files should have _s2_
+    if m_dir == "s1":
+        file_id = pair_id.replace("_s2_", "_s1_")
+    else:
+        file_id = pair_id.replace("_s1_", "_s2_")
+        
+    # Check flat layout first
+    for ext in (".png", ".tif", ".tiff"):
+        img_path = Path(data_dir) / m_dir / f"{file_id}{ext}"
+        if img_path.exists():
+            return FileResponse(img_path)
+            
+    # Check per-ROI layout
+    if Path(data_dir).exists():
+        for folder in Path(data_dir).iterdir():
+            if folder.is_dir() and folder.name.startswith(m_dir):
+                for ext in (".png", ".tif", ".tiff"):
+                    img_path = folder / f"{file_id}{ext}"
+                    if img_path.exists():
+                        return FileResponse(img_path)
+                    
+    logger.warning(f"Image not found on disk: {file_id} in {m_dir} (modality={modality}, pair_id={pair_id})")
+    raise HTTPException(status_code=404, detail="Image not found on disk")
 
 
 @app.post("/api/search", response_model=SearchResponse, tags=["retrieval"])

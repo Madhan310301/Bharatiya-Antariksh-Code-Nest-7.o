@@ -275,6 +275,7 @@ class InferenceEngine:
                 "similarity": float(sim),
                 "pair_id": pair_id,
                 "supabase_url": supabase_url,
+                "image_url": f"http://localhost:8000/api/images/{target_modality}/{pair_id}",
                 "lat": meta.get("lat"),
                 "lon": meta.get("lon"),
                 "season": meta.get("season"),

@@ -56,6 +56,20 @@ Thumbs.db
 venv/
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
 
 # Build output
 build/
+
+# SatBridge custom ignores
+.next/
+checkpoints/
+faiss_index/
+Dataset*/
+*.pt
+*.pkl
+*.bin
+*.h5

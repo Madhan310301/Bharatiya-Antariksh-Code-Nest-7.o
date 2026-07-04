@@ -128,36 +128,46 @@ def _build_optical_transforms(augment: bool = True) -> transforms.Compose:
 
 
 def _load_sar_image(path: str) -> torch.Tensor:
-    """Load a single-channel GeoTIFF SAR image and apply log1p transform.
+    """Load a single-channel SAR image and normalize appropriately.
+
+    Supports both decibel (dB, can contain negative values) and linear amplitude formats.
 
     Args:
-        path: Filesystem path to the SAR GeoTIFF.
+        path: Filesystem path to the SAR image (.tif or .png).
 
     Returns:
         Float32 tensor of shape (1, H, W).
     """
-    if HAS_RASTERIO:
+    path_lower = path.lower()
+    if HAS_RASTERIO and path_lower.endswith((".tif", ".tiff")):
         with rasterio.open(path) as src:
             arr = src.read(1).astype(np.float32)
     else:
         from PIL import Image
-
         arr = np.array(Image.open(path).convert("L"), dtype=np.float32)
 
-    arr = np.log1p(np.clip(arr, 0, None))
+    # Dynamic format check: if negative values exist, it is in dB scale.
+    if np.any(arr < 0):
+        # Already log-scaled (decibel). Do not apply log1p or clip at 0.
+        pass
+    else:
+        # Linear amplitude. Apply log1p to compress dynamic range.
+        arr = np.log1p(np.clip(arr, 0, None))
+
     return torch.from_numpy(arr).unsqueeze(0)  # (1, H, W)
 
 
 def _load_optical_image(path: str) -> torch.Tensor:
-    """Load a 3-channel GeoTIFF Optical image.
+    """Load a 3-channel Optical image.
 
     Args:
-        path: Filesystem path to the Optical GeoTIFF.
+        path: Filesystem path to the Optical image (.tif or .png).
 
     Returns:
         Float32 tensor of shape (3, H, W) in [0, 1] range.
     """
-    if HAS_RASTERIO:
+    path_lower = path.lower()
+    if HAS_RASTERIO and path_lower.endswith((".tif", ".tiff")):
         with rasterio.open(path) as src:
             arr = src.read([1, 2, 3]).astype(np.float32)
             arr = np.clip(arr / 10000.0, 0, 1)
@@ -219,17 +229,103 @@ class SAROpticalPairDataset(Dataset):
         )
 
     def _discover_pairs(self) -> list[str]:
-        """Discover and split pair IDs deterministically."""
+        """Discover and split pair IDs deterministically, checking both directories.
+
+        Supports two directory layouts:
+          - **Flat**: ``root/s1/*.png`` and ``root/s2/*.png`` (Summer-compatible)
+          - **Per-ROI**: ``root/s1_<roi>/*.png`` and ``root/s2_<roi>/*.png`` (SEN1-2 native)
+
+        Auto-detects which layout is present. If flat ``s1/`` exists with files,
+        uses flat mode. Otherwise falls back to scanning per-ROI ``s1_*/s2_*``
+        subfolders.
+        """
         s1_dir = self.root_dir / "s1"
-        if not s1_dir.exists():
-            raise FileNotFoundError(f"SAR directory not found: {s1_dir}")
+        s2_dir = self.root_dir / "s2"
 
-        all_ids = sorted(
-            p.stem.replace("_s1", "") for p in s1_dir.glob("*_s1.tif")
+        # --- Auto-detect layout ---
+        has_flat_s1 = False
+        if s1_dir.exists():
+            with os.scandir(s1_dir) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.endswith((".png", ".tif")):
+                        has_flat_s1 = True
+                        break
+
+        has_flat_s2 = False
+        if s2_dir.exists():
+            with os.scandir(s2_dir) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.endswith((".png", ".tif")):
+                        has_flat_s2 = True
+                        break
+
+        if has_flat_s1 and has_flat_s2:
+            # Flat layout (Summer-compatible)
+            self._layout = "flat"
+            return self._discover_flat(s1_dir, s2_dir)
+        else:
+            # Per-ROI layout (SEN1-2 native)
+            self._layout = "per_roi"
+            return self._discover_per_roi()
+
+    def _discover_flat(self, s1_dir: Path, s2_dir: Path) -> list[str]:
+        """Discover pairs in flat s1/ and s2/ directories using fast in-memory matching."""
+        # Collect s1 files
+        s1_stems = set()
+        with os.scandir(s1_dir) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.endswith((".png", ".tif")):
+                    s1_stems.add(entry.name.rsplit(".", 1)[0])
+
+        # Collect s2 files
+        s2_stems = set()
+        with os.scandir(s2_dir) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.endswith((".png", ".tif")):
+                    s2_stems.add(entry.name.rsplit(".", 1)[0])
+
+        # Match in-memory: find matching optical files
+        all_ids = []
+        for s1_stem in sorted(s1_stems):
+            opt_stem = s1_stem.replace("_s1_", "_s2_")
+            if opt_stem in s2_stems:
+                all_ids.append(s1_stem)
+
+        logger.info(f"Verified dataset (flat): {len(s1_stems)} SAR candidates -> {len(all_ids)} matched pairs found in both s1 and s2.")
+        return self._split_ids(all_ids)
+
+    def _discover_per_roi(self) -> list[str]:
+        """Discover pairs from per-ROI s1_*/s2_* subdirectories."""
+        # Build filename->path lookup for both modalities
+        self._sar_path_map: dict[str, Path] = {}
+        self._opt_path_map: dict[str, Path] = {}
+
+        for subdir in sorted(self.root_dir.iterdir()):
+            if not subdir.is_dir():
+                continue
+            name = subdir.name
+            if name.startswith("s1_"):
+                for f in subdir.glob("*.png"):
+                    self._sar_path_map[f.stem] = f
+            elif name.startswith("s2_"):
+                for f in subdir.glob("*.png"):
+                    self._opt_path_map[f.stem] = f
+
+        # Match pairs: for each SAR file, check if there's a corresponding Optical file
+        all_ids = []
+        for sar_stem in sorted(self._sar_path_map.keys()):
+            opt_stem = sar_stem.replace("_s1_", "_s2_")
+            if opt_stem in self._opt_path_map:
+                all_ids.append(sar_stem)
+
+        logger.info(
+            f"Verified dataset (per-ROI): {len(self._sar_path_map)} SAR candidates "
+            f"-> {len(all_ids)} matched pairs found."
         )
-        if not all_ids:
-            all_ids = sorted(p.stem for p in s1_dir.glob("*.tif"))
+        return self._split_ids(all_ids)
 
+    def _split_ids(self, all_ids: list[str]) -> list[str]:
+        """Deterministically split IDs into train/val/test."""
         n = len(all_ids)
         n_train = int(n * self.SPLIT_RATIOS[0])
         n_val = int(n * self.SPLIT_RATIOS[1])
@@ -242,16 +338,30 @@ class SAROpticalPairDataset(Dataset):
             return all_ids[n_train + n_val :]
 
     def _sar_path(self, pair_id: str) -> Path:
-        p = self.root_dir / "s1" / f"{pair_id}_s1.tif"
-        if not p.exists():
-            p = self.root_dir / "s1" / f"{pair_id}.tif"
-        return p
+        sar_id = pair_id.replace("_s2_", "_s1_")
+        # Per-ROI mode: use the pre-built lookup
+        if self._layout == "per_roi" and hasattr(self, "_sar_path_map"):
+            if sar_id in self._sar_path_map:
+                return self._sar_path_map[sar_id]
+        # Flat mode: search in s1/
+        for ext in ("_s1.tif", ".tif", "_s1.png", ".png", ""):
+            p = self.root_dir / "s1" / f"{sar_id}{ext}"
+            if p.exists() and p.is_file():
+                return p
+        return self.root_dir / "s1" / f"{sar_id}_s1.tif"
 
     def _optical_path(self, pair_id: str) -> Path:
-        p = self.root_dir / "s2" / f"{pair_id}_s2.tif"
-        if not p.exists():
-            p = self.root_dir / "s2" / f"{pair_id}.tif"
-        return p
+        opt_id = pair_id.replace("_s1_", "_s2_")
+        # Per-ROI mode: use the pre-built lookup
+        if self._layout == "per_roi" and hasattr(self, "_opt_path_map"):
+            if opt_id in self._opt_path_map:
+                return self._opt_path_map[opt_id]
+        # Flat mode: search in s2/
+        for ext in ("_s2.tif", ".tif", "_s2.png", ".png", ""):
+            p = self.root_dir / "s2" / f"{opt_id}{ext}"
+            if p.exists() and p.is_file():
+                return p
+        return self.root_dir / "s2" / f"{opt_id}_s2.tif"
 
     def __len__(self) -> int:
         return len(self.pair_ids)
