@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from loguru import logger
 from ml.dataset import create_dataloaders
 from ml.loss import InfoNCELoss
 from ml.model import DualEncoder
+from ml.model_factory import create_model
+
 
 
 # ---------------------------------------------------------------------------
@@ -65,10 +68,12 @@ class TrainConfig:
     num_workers: int = 4
     use_wandb: bool = False
     emb_dim: int = 256
-    backbone: str = "vit"
+    backbone: str = "resnet18"
+    mining: str = "random"
     mixup_alpha: float = 0.2
     resume: str = ""
     patience: int = 5
+    max_train_batches: int = -1
     device: str = field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
 
 
@@ -91,14 +96,18 @@ def parse_args() -> TrainConfig:
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--use_wandb", action="store_true")
     parser.add_argument("--emb_dim", type=int, default=256)
-    parser.add_argument("--backbone", type=str, default="vit", choices=["vit", "resnet50"])
+    parser.add_argument("--backbone", type=str, default="resnet18", choices=["resnet18", "resnet50", "vit"])
+    parser.add_argument("--mining", type=str, default="random", choices=["random", "semi_hard", "hard"])
     parser.add_argument("--mixup_alpha", type=float, default=0.2)
     parser.add_argument("--resume", type=str, default="",
                         help="Path to checkpoint to resume from.")
     parser.add_argument("--patience", type=int, default=5,
                         help="Early-stopping patience on Recall@10 (0 = off).")
+    parser.add_argument("--max_train_batches", type=int, default=-1,
+                        help="If > 0, limit number of train batches per epoch.")
     a = parser.parse_args()
     return TrainConfig(**vars(a))
+
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +294,7 @@ def train(cfg: TrainConfig) -> None:
     logger.info(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}")
 
     # Model
-    model = DualEncoder(emb_dim=cfg.emb_dim, backbone=cfg.backbone).to(device)
+    model = create_model(backbone=cfg.backbone, emb_dim=cfg.emb_dim, device=cfg.device)
 
     # Multi-GPU support
     if torch.cuda.device_count() > 1:
@@ -293,7 +302,14 @@ def train(cfg: TrainConfig) -> None:
         model = nn.DataParallel(model)
 
     # Loss
-    criterion = InfoNCELoss(temperature=cfg.temperature)
+    if cfg.mining != "random":
+        from ml.mining import get_mining_loss
+        criterion = get_mining_loss(mining_strategy=cfg.mining, temperature=cfg.temperature)
+        logger.info(f"Using MinedContrastiveLoss with strategy: {cfg.mining}")
+    else:
+        criterion = InfoNCELoss(temperature=cfg.temperature)
+        logger.info("Using standard InfoNCELoss")
+
 
     # Optimizer
     raw_model = model.module if isinstance(model, nn.DataParallel) else model
@@ -313,13 +329,28 @@ def train(cfg: TrainConfig) -> None:
 
     # Resume from checkpoint
     start_epoch = 0
+    start_batch_idx = -1
     if cfg.resume and Path(cfg.resume).exists():
         logger.info(f"Resuming from {cfg.resume}")
         ckpt = torch.load(cfg.resume, map_location=device)
         raw_model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt.get("optimizer_state_dict", {}))
+        if "scheduler_state_dict" in ckpt:
+            try:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            except Exception as e:
+                logger.warning(f"Could not load scheduler state dict: {e}. Fast-forwarding scheduler.")
+                start_step = ckpt.get("epoch", 0) * len(train_loader) + (ckpt.get("batch_idx", -1) + 1)
+                for _ in range(start_step):
+                    scheduler.step()
+        else:
+            start_step = ckpt.get("epoch", 0) * len(train_loader) + (ckpt.get("batch_idx", -1) + 1)
+            for _ in range(start_step):
+                scheduler.step()
+
         start_epoch = ckpt.get("epoch", 0)
-        logger.info(f"Resumed at epoch {start_epoch}.")
+        start_batch_idx = ckpt.get("batch_idx", -1)
+        logger.info(f"Resumed at epoch {start_epoch}, batch {start_batch_idx}.")
 
     # Optional wandb
     if cfg.use_wandb:
@@ -347,39 +378,105 @@ def train(cfg: TrainConfig) -> None:
 
         epoch_loss = 0.0
         epoch_acc = 0.0
+        epoch_pct_hard = 0.0
         n_batches = 0
 
-        for batch in train_loader:
-            sar = batch["sar"].to(device, non_blocking=True)
-            optical = batch["optical"].to(device, non_blocking=True)
+        for batch_idx, batch in enumerate(train_loader):
+            # Skip already processed batches if resuming mid-epoch
+            if epoch == start_epoch and batch_idx <= start_batch_idx:
+                continue
 
-            optimizer.zero_grad()
+            if cfg.max_train_batches > 0 and batch_idx >= cfg.max_train_batches:
+                logger.info(f"Reached max_train_batches={cfg.max_train_batches}. Stopping training epoch early.")
+                break
+            pair_ids = batch["pair_id"]
+            
+            try:
+                sar = batch["sar"].to(device, non_blocking=True)
+                optical = batch["optical"].to(device, non_blocking=True)
 
-            with autocast(enabled=device.type == "cuda"):
-                sar_emb, opt_emb = model(sar, optical)
-                loss, acc = criterion(sar_emb, opt_emb)
+                optimizer.zero_grad()
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
-            scheduler.step()
+                with autocast(enabled=device.type == "cuda"):
+                    sar_emb, opt_emb = model(sar, optical)
+                    loss, acc = criterion(sar_emb, opt_emb)
 
-            # Update momentum encoders
-            raw_model.update_momentum_encoders()
+                # Check for NaN / Inf loss
+                if torch.isnan(loss) or torch.isinf(loss):
+                    logger.error(
+                        f"🚨 NaN/Inf Loss detected at batch {batch_idx}! "
+                        f"Pair IDs in batch: {pair_ids}"
+                    )
+                    raise ValueError(f"NaN/Inf loss encountered: {loss.item()}")
+
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                scheduler.step()
+
+                # Update momentum encoders
+                raw_model.update_momentum_encoders()
+                
+            except Exception as exc:
+                import traceback
+                logger.error(
+                    f"🚨 Error occurred in batch {batch_idx}!\n"
+                    f"Error: {exc}\n"
+                    f"Traceback:\n{traceback.format_exc()}\n"
+                    f"Files in this batch: {pair_ids}"
+                )
+                raise exc
+
+            # Batch Heartbeat log
+            current_time = time.strftime("%H:%M:%S")
+            logger.info(
+                f"💓 Heartbeat: Batch {batch_idx}/{len(train_loader)} | "
+                f"Loss={loss.item():.4f} | Acc={acc:.3f} | Time={current_time}"
+            )
+
+            # Save periodic batch-level checkpoint for crash recovery (every 20 batches)
+            if (batch_idx + 1) % 20 == 0:
+                temp_ckpt_path = Path(cfg.checkpoint_dir) / "latest_temp.pt"
+                logger.info(f"💾 Saving periodic checkpoint for crash recovery to {temp_ckpt_path}")
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "batch_idx": batch_idx,
+                        "model_state_dict": raw_model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "emb_dim": cfg.emb_dim,
+                        "backbone": cfg.backbone,
+                        "mining": cfg.mining,
+                    },
+                    temp_ckpt_path,
+                )
 
             epoch_loss += loss.item()
             epoch_acc += acc
+            
+            # Record mining statistics if MinedContrastiveLoss is used
+            if hasattr(criterion, "last_mining_stats") and criterion.last_mining_stats:
+                epoch_pct_hard += criterion.last_mining_stats.get("pct_hard_negatives", 0.0)
+                
             n_batches += 1
+
+        # Check if we processed any batches (avoid divide by zero if fully skipped)
+        if n_batches == 0:
+            logger.warning("No batches were processed in this epoch loop. Skipping epoch metrics calculation.")
+            continue
 
         avg_loss = epoch_loss / n_batches
         avg_acc = epoch_acc / n_batches
+        avg_pct_hard = epoch_pct_hard / n_batches if cfg.mining != "random" else 0.0
         current_lr = scheduler.get_last_lr()[0]
 
         logger.info(
             f"Epoch [{epoch + 1}/{cfg.epochs}] "
-            f"loss={avg_loss:.4f}  acc={avg_acc:.3f}  lr={current_lr:.2e}"
+            f"loss={avg_loss:.4f}  acc={avg_acc:.3f}  lr={current_lr:.2e}  "
+            f"pct_hard={avg_pct_hard * 100:.1f}%"
         )
 
         # Validation
@@ -397,6 +494,30 @@ def train(cfg: TrainConfig) -> None:
         history["recall_at_1"].append(val_metrics["recall_at_1"])
         history["recall_at_10"].append(val_metrics["recall_at_10"])
 
+        # Write to training_log.json
+        import json
+        log_path = Path(cfg.checkpoint_dir) / "training_log.json"
+        log_data = []
+        if log_path.exists():
+            try:
+                with open(log_path, "r", encoding="utf-8") as f:
+                    log_data = json.load(f)
+            except Exception:
+                pass
+        
+        epoch_log = {
+            "epoch": epoch + 1,
+            "train_loss": avg_loss,
+            "train_acc": avg_acc,
+            "lr": current_lr,
+            "pct_hard_negatives": avg_pct_hard,
+            **val_metrics
+        }
+        log_data.append(epoch_log)
+        
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(log_data, f, indent=2)
+
         if cfg.use_wandb:
             import wandb
             wandb.log(
@@ -405,6 +526,7 @@ def train(cfg: TrainConfig) -> None:
                     "train/loss": avg_loss,
                     "train/accuracy": avg_acc,
                     "train/lr": current_lr,
+                    "train/pct_hard_negatives": avg_pct_hard,
                     **{f"val/{k}": v for k, v in val_metrics.items()},
                 }
             )
@@ -419,6 +541,7 @@ def train(cfg: TrainConfig) -> None:
                 "val_metrics": val_metrics,
                 "emb_dim": cfg.emb_dim,
                 "backbone": cfg.backbone,
+                "mining": cfg.mining,
             },
             ckpt_path,
         )
@@ -433,6 +556,7 @@ def train(cfg: TrainConfig) -> None:
                     "val_metrics": val_metrics,
                     "emb_dim": cfg.emb_dim,
                     "backbone": cfg.backbone,
+                    "mining": cfg.mining,
                 },
                 Path(cfg.checkpoint_dir) / "best_model.pt",
             )
@@ -446,9 +570,22 @@ def train(cfg: TrainConfig) -> None:
             patience_counter += 1
             logger.info(f"  Early-stop patience: {patience_counter}/{cfg.patience}")
 
+        # Completed epoch successfully - clean up batch-level temp checkpoint
+        temp_ckpt_path = Path(cfg.checkpoint_dir) / "latest_temp.pt"
+        if temp_ckpt_path.exists():
+            try:
+                temp_ckpt_path.unlink()
+                logger.info("  ✓ Cleaned up periodic batch checkpoint.")
+            except OSError:
+                pass
+        
+        # Reset start_batch_idx so subsequent epochs start from batch 0
+        start_batch_idx = -1
+
         if cfg.patience > 0 and patience_counter >= cfg.patience:
             logger.info(f"Early stopping triggered at epoch {epoch + 1}.")
             break
+
 
     # Save training curves
     curves_path = str(Path(cfg.checkpoint_dir) / "training_curves.png")

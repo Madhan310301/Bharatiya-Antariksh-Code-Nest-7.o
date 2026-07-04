@@ -113,6 +113,7 @@ class SearchResult(BaseModel):
     similarity: float
     pair_id: str
     supabase_url: Optional[str] = None
+    image_url: Optional[str] = None
     lat: Optional[float] = None
     lon: Optional[float] = None
     season: Optional[str] = None

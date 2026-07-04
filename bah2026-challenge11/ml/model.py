@@ -90,19 +90,23 @@ def _build_vit_encoder(in_channels: int = 3, emb_dim: int = 256) -> nn.Module:
     return ViTEncoder()
 
 
-def _build_resnet_encoder(in_channels: int = 3, emb_dim: int = 256) -> nn.Module:
-    """Build a ResNet50 encoder with ProjectionHead (ImageNet pretrained).
+def _build_resnet_encoder(in_channels: int = 3, emb_dim: int = 256, variant: str = "resnet18") -> nn.Module:
+    """Build a ResNet encoder with ProjectionHead.
 
     Args:
         in_channels: Input channels (1 for SAR, 3 for Optical).
         emb_dim:     Output embedding dimension.
+        variant:     'resnet18' or 'resnet50'.
 
     Returns:
         An nn.Module with a ``forward(x)`` that returns (B, emb_dim) embeddings.
     """
-    from torchvision.models import ResNet50_Weights, resnet50
-
-    backbone = resnet50(weights=ResNet50_Weights.DEFAULT)
+    if variant == "resnet50":
+        from torchvision.models import ResNet50_Weights, resnet50
+        backbone = resnet50(weights=ResNet50_Weights.DEFAULT)
+    else:
+        from torchvision.models import ResNet18_Weights, resnet18
+        backbone = resnet18(weights=ResNet18_Weights.DEFAULT)
 
     if in_channels != 3:
         original = backbone.conv1
@@ -117,9 +121,10 @@ def _build_resnet_encoder(in_channels: int = 3, emb_dim: int = 256) -> nn.Module
         with torch.no_grad():
             backbone.conv1.weight.copy_(original.weight.mean(dim=1, keepdim=True))
 
-    in_features = backbone.fc.in_features  # 2048
+    in_features = backbone.fc.in_features  # 512 for resnet18, 2048 for resnet50
     backbone.fc = ProjectionHead(in_dim=in_features, out_dim=emb_dim)
     return backbone
+
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +193,7 @@ class DualEncoder(nn.Module):
 
     Args:
         emb_dim:  Shared embedding dimension (default 256).
-        backbone: ``"vit"`` or ``"resnet50"``.
+        backbone: ``"resnet18"``, ``"resnet50"``, or ``"vit"``.
         with_thermal: If True, instantiate a third encoder for thermal/IR.
         momentum: EMA momentum for momentum encoders (default 0.995).
     """
@@ -196,7 +201,7 @@ class DualEncoder(nn.Module):
     def __init__(
         self,
         emb_dim: int = 256,
-        backbone: str = "vit",
+        backbone: str = "resnet18",
         with_thermal: bool = False,
         momentum: float = 0.995,
     ) -> None:
@@ -205,7 +210,12 @@ class DualEncoder(nn.Module):
         self.backbone_type = backbone
         self.with_thermal = with_thermal
 
-        build = _build_vit_encoder if backbone == "vit" else _build_resnet_encoder
+        if backbone == "vit":
+            build = _build_vit_encoder
+        elif backbone == "resnet50":
+            build = lambda in_channels, emb_dim: _build_resnet_encoder(in_channels, emb_dim, "resnet50")
+        else:
+            build = lambda in_channels, emb_dim: _build_resnet_encoder(in_channels, emb_dim, "resnet18")
 
         logger.info(f"Building SAR encoder ({backbone}, 1-ch)…")
         self.sar_encoder = build(in_channels=1, emb_dim=emb_dim)
@@ -227,18 +237,18 @@ class DualEncoder(nn.Module):
 
         # Freeze schedule state
         self._freeze_applied = False
-        if backbone == "resnet50":
+        if backbone in ("resnet50", "resnet18"):
             self._freeze_blocks(frozen=True)
 
         logger.info(f"DualEncoder ready (backbone={backbone}, emb_dim={emb_dim}).")
 
     # ------------------------------------------------------------------
-    # Freeze schedule (ResNet50 only)
+    # Freeze schedule (ResNet only)
     # ------------------------------------------------------------------
 
     def _freeze_blocks(self, frozen: bool) -> None:
-        """Freeze / unfreeze layer1 and layer2 in ResNet50 encoders."""
-        if self.backbone_type != "resnet50":
+        """Freeze / unfreeze layer1 and layer2 in ResNet encoders."""
+        if self.backbone_type not in ("resnet50", "resnet18"):
             return
         for enc in self._all_online_encoders():
             for name in ("layer1", "layer2"):
@@ -256,13 +266,13 @@ class DualEncoder(nn.Module):
     def set_freeze_schedule(self, epoch: int) -> None:
         """Apply the freezing schedule based on the current epoch.
 
-        Epochs 0–4: layer1 & layer2 frozen (ResNet50 only).
+        Epochs 0–4: layer1 & layer2 frozen (ResNet only).
         Epoch 5+:   all layers trainable.
 
         Args:
             epoch: Current training epoch (0-indexed).
         """
-        if self.backbone_type != "resnet50":
+        if self.backbone_type not in ("resnet50", "resnet18"):
             return
         if epoch < 5:
             self._freeze_blocks(frozen=True)
@@ -270,6 +280,7 @@ class DualEncoder(nn.Module):
         else:
             self._freeze_blocks(frozen=False)
             logger.debug(f"Epoch {epoch}: all layers trainable.")
+
 
     # ------------------------------------------------------------------
     # Momentum update

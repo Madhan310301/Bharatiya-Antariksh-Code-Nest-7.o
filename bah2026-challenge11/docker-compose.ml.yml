@@ -1,0 +1,39 @@
+# =============================================================================
+# docker-compose.ml.yml — SatBridge ML Inference Server
+#
+# Usage:
+#   docker compose -f docker-compose.ml.yml up --build
+#
+# The service mounts the dataset and checkpoints as read-only volumes
+# and exposes the API on port 8000. GPU access is requested via the
+# NVIDIA Container Toolkit (falls back gracefully to CPU if unavailable).
+# =============================================================================
+
+version: '3.8'
+
+services:
+  satbridge-ml:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    container_name: satbridge-ml-server
+    ports:
+      - '8000:8000'
+    volumes:
+      # Mount the dataset directory read-only
+      - ./summer:/app/summer:ro
+      # Mount checkpoints read-only
+      - ./checkpoints:/app/checkpoints:ro
+    environment:
+      - CHECKPOINT_PATH=/app/checkpoints/best_model.pt
+      - DATA_DIR=/app/summer
+      - BACKBONE=vit
+      - EMB_DIM=256
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
